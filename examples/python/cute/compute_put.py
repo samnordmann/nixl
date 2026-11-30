@@ -171,7 +171,8 @@ def run_peer(agent, peer_name, args, level, threads, first_sequence):
     rank = dist.get_rank()
     peer = 1 - rank
     stream = torch.cuda.current_stream()
-    src = torch.full((args.elements + 4,), -1, device="cuda", dtype=torch.int32)
+    # A one-word overrun must copy a different value into the destination guard.
+    src = torch.full((args.elements + 4,), -2, device="cuda", dtype=torch.int32)
     recv = torch.full_like(src, -1)
     ready = torch.tensor([0, (first_sequence - 1) * 7], device="cuda", dtype=torch.int64)
     observed = torch.empty(args.elements, device="cuda", dtype=torch.int32)
@@ -192,7 +193,7 @@ def run_peer(agent, peer_name, args, level, threads, first_sequence):
     deadline = time.monotonic() + 60
     while b"connected" not in agent.get_new_notifs().get(peer_name, []):
         if time.monotonic() > deadline:
-            raise TimeoutError("NIXL connection handshake")
+            raise TimeoutError(f"NIXL connection handshake with {peer_name}")
         time.sleep(0.001)
     dist.barrier()
     local = agent.prep_mem_view(agent.get_xfer_descs([ready, src]))
@@ -227,11 +228,14 @@ def run_peer(agent, peer_name, args, level, threads, first_sequence):
     agent.release_mem_view(remote)
     agent.release_mem_view(local)
     dist.barrier()  # All borrowed views gone before owners deregister memory.
-    if rank == 0 and not agent.remove_remote_agent(peer_name):
-        raise RuntimeError(f"sender could not retire {peer_name}")
-    dist.barrier()  # Keep the receiver alive until the sender has disconnected.
-    if rank == 1:
-        agent.remove_remote_agent(peer_name)
+    replacing = args.reconnect and first_sequence == 1
+    if replacing and rank == 1:
+        dist.barrier()  # Keep the original receiver alive until the sender retires it.
+    removed = agent.remove_remote_agent(peer_name)
+    if replacing and rank == 0:
+        if not removed:
+            raise RuntimeError(f"sender could not retire {peer_name}")
+        dist.barrier()
     agent.deregister_memory(registration)
 
 
@@ -270,17 +274,20 @@ def main():
     for epoch, receiver_name in enumerate(receivers):
         agent = sender if rank == 0 else nixl_agent(receiver_name, config)
         peer_name = receiver_name if rank == 0 else "cute-0"
+        if args.reconnect:
+            logging.info("rank %d: starting generation %d with %s", rank, epoch + 1, peer_name)
         run_peer(agent, peer_name, args, level, threads, first_sequence=1 + 3 * epoch)
-        logging.info("rank %d: verified transfers with %s", rank, peer_name)
+        if args.reconnect:
+            logging.info("rank %d: verified generation %d with %s", rank, epoch + 1, peer_name)
         del agent
-        dist.barrier()  # The old receiver and its registration have been retired.
+        if epoch + 1 < len(receivers):
+            dist.barrier()  # Destroy the old receiver before creating its replacement.
     dist.destroy_process_group()
     logging.info(
-        "rank %d: compute + PUT + atomic, %s, defer=%s, peers=%d: PASS",
+        "rank %d: compute + PUT + atomic, %s, defer=%s: PASS",
         rank,
         args.level,
         args.defer,
-        len(receivers),
     )
 
 
