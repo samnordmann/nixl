@@ -167,41 +167,17 @@ def launch(
         )
 
 
-def main():
-    logging.basicConfig(level=logging.INFO, format="%(message)s")
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--level", choices=("thread", "warp", "block"), default="block")
-    parser.add_argument("--elements", type=int, default=1037)
-    parser.add_argument("--defer", action="store_true")
-    args = parser.parse_args()
-    if args.elements < 1:
-        parser.error("--elements must be positive")
-    level, threads = {
-        "thread": (device.THREAD, 1),
-        "warp": (device.WARP, 32),
-        "block": (device.BLOCK, 128),
-    }[args.level]
-    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
-    dist.init_process_group("gloo", timeout=timedelta(seconds=120))
-    if dist.get_world_size() != 2:
-        raise ValueError("run with torchrun --standalone --nproc-per-node=2")
-    rank, peer = dist.get_rank(), 1 - dist.get_rank()
+def run_peer(agent, peer_name, args, level, threads, first_sequence):
+    rank = dist.get_rank()
+    peer = 1 - rank
     stream = torch.cuda.current_stream()
     src = torch.full((args.elements + 4,), -1, device="cuda", dtype=torch.int32)
     recv = torch.full_like(src, -1)
-    ready = torch.zeros(2, device="cuda", dtype=torch.int64)
+    ready = torch.tensor([0, (first_sequence - 1) * 7], device="cuda", dtype=torch.int64)
     observed = torch.empty(args.elements, device="cuda", dtype=torch.int32)
     requests = torch.zeros(device.REQUEST_BYTES, device="cuda", dtype=torch.uint8)
     status = torch.zeros(threads * 2, device="cuda", dtype=torch.int32)
     stream.synchronize()
-    agent = nixl_agent(
-        f"cute-{rank}",
-        nixl_agent_config(
-            backends=["UCX"],
-            enable_prog_thread=True,
-            sync_mode=nixl_thread_sync_t.NIXL_THREAD_SYNC_RW,
-        ),
-    )
     registration = agent.register_memory([src, recv, ready])
     coords = [
         (t.data_ptr(), t.numel() * t.element_size(), t.get_device(), agent.name)
@@ -211,10 +187,10 @@ def main():
     dist.all_gather_object(metadata, (agent.get_agent_metadata(), coords))
     agent.add_remote_agent(metadata[peer][0])
     dist.barrier()
-    agent.make_connection(f"cute-{peer}")
-    agent.send_notif(f"cute-{peer}", b"connected")
+    agent.make_connection(peer_name)
+    agent.send_notif(peer_name, b"connected")
     deadline = time.monotonic() + 60
-    while b"connected" not in agent.get_new_notifs().get(f"cute-{peer}", []):
+    while b"connected" not in agent.get_new_notifs().get(peer_name, []):
         if time.monotonic() > deadline:
             raise TimeoutError("NIXL connection handshake")
         time.sleep(0.001)
@@ -234,7 +210,7 @@ def main():
     )
     compiled = cute.compile(launch, *tensors, local, remote, cutlass.Int64(1), *tail)
     dist.barrier()
-    for sequence in range(1, 4):
+    for sequence in range(first_sequence, first_sequence + 3):
         # Constexpr launch parameters were consumed by cute.compile.
         compiled(*tensors, local, remote, cutlass.Int64(sequence), cu_stream)
         # Validation/reuse boundary only; no CPU involvement inside the kernel.
@@ -251,14 +227,60 @@ def main():
     agent.release_mem_view(remote)
     agent.release_mem_view(local)
     dist.barrier()  # All borrowed views gone before owners deregister memory.
-    agent.remove_remote_agent(f"cute-{peer}")
+    if rank == 0 and not agent.remove_remote_agent(peer_name):
+        raise RuntimeError(f"sender could not retire {peer_name}")
+    dist.barrier()  # Keep the receiver alive until the sender has disconnected.
+    if rank == 1:
+        agent.remove_remote_agent(peer_name)
     agent.deregister_memory(registration)
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--level", choices=("thread", "warp", "block"), default="block")
+    parser.add_argument("--elements", type=int, default=1037)
+    parser.add_argument("--defer", action="store_true")
+    parser.add_argument(
+        "--reconnect",
+        action="store_true",
+        help="replace the receiver agent after the first three validated transfers",
+    )
+    args = parser.parse_args()
+    if args.elements < 1:
+        parser.error("--elements must be positive")
+    level, threads = {
+        "thread": (device.THREAD, 1),
+        "warp": (device.WARP, 32),
+        "block": (device.BLOCK, 128),
+    }[args.level]
+    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+    dist.init_process_group("gloo", timeout=timedelta(seconds=120))
+    if dist.get_world_size() != 2:
+        raise ValueError("run with torchrun --standalone --nproc-per-node=2")
+    config = nixl_agent_config(
+        backends=["UCX"],
+        enable_prog_thread=True,
+        sync_mode=nixl_thread_sync_t.NIXL_THREAD_SYNC_RW,
+    )
+    rank = dist.get_rank()
+    # Keep the initiating agent alive across retirement of the first peer.
+    sender = nixl_agent("cute-0", config) if rank == 0 else None
+    receivers = ("cute-1", "cute-1-replacement") if args.reconnect else ("cute-1",)
+    for epoch, receiver_name in enumerate(receivers):
+        agent = sender if rank == 0 else nixl_agent(receiver_name, config)
+        peer_name = receiver_name if rank == 0 else "cute-0"
+        run_peer(agent, peer_name, args, level, threads, first_sequence=1 + 3 * epoch)
+        logging.info("rank %d: verified transfers with %s", rank, peer_name)
+        del agent
+        dist.barrier()  # The old receiver and its registration have been retired.
     dist.destroy_process_group()
     logging.info(
-        "rank %d: compute + PUT + atomic, %s, defer=%s: PASS",
+        "rank %d: compute + PUT + atomic, %s, defer=%s, peers=%d: PASS",
         rank,
         args.level,
         args.defer,
+        len(receivers),
     )
 
 

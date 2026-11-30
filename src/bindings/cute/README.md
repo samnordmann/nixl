@@ -48,6 +48,11 @@ timeout --signal=TERM --kill-after=10s 120s \
   torchrun --standalone --nproc-per-node=2 examples/python/cute/compute_put.py
 ```
 
+Pass `--reconnect` to repeat the validation with a replacement receiver agent.
+The sender retires the first peer before loading the new agent's metadata.
+Run one rank per node with `UCX_TLS=rc_gda,rc,cuda_copy,sm,self` to exercise
+network GDA; use `UCX_RC_GDA_EP_ALLOC_MODE=pool` to cover pooled QP reuse.
+
 Use a Python environment that can import the installed CUDA backend; `uv` must
 be available at Meson setup to build the meta wheel. Meson builds one
 `libnixl_device_sm_<arch>.bc` per target in `nixl_cuda_arch_list` and installs
