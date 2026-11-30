@@ -48,10 +48,21 @@ timeout --signal=TERM --kill-after=10s 120s \
   torchrun --standalone --nproc-per-node=2 examples/python/cute/compute_put.py
 ```
 
-Pass `--reconnect` to repeat the validation with a replacement receiver agent.
-The sender retires the first peer before loading the new agent's metadata.
-Run one rank per node with `UCX_TLS=rc_gda,rc,cuda_copy,sm,self` to exercise
-network GDA. Set `UCX_RC_GDA_EP_ALLOC_MODE=pool` to run with the QP pool enabled.
+Pass `--replace-peer` to keep the sender alive while replacing the receiver
+with a differently named agent. Each receiver checks three distinct payloads,
+readiness counters and guard regions. The sender retires the first receiver
+before loading the replacement's metadata.
+
+For a two-host run with GDA available and QP pooling enabled, set `RDZV_HOST`
+to the first host's reachable hostname and `RDZV_ID` to the same unique job ID
+on both hosts. Run this command once on each host from the repository root:
+
+```sh
+UCX_TLS=rc_gda,rc,cuda_copy,sm,self UCX_RC_GDA_EP_ALLOC_MODE=pool \
+  timeout --kill-after=10s 300s torchrun --nnodes=2 --nproc-per-node=1 \
+    --rdzv-backend=c10d --rdzv-endpoint="${RDZV_HOST}:29400" --rdzv-id="${RDZV_ID}" \
+    examples/python/cute/compute_put.py --replace-peer --level thread
+```
 
 Use a Python environment that can import the installed CUDA backend; `uv` must
 be available at Meson setup to build the meta wheel. Meson builds one

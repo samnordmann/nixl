@@ -9,6 +9,7 @@ loop, counter protocol and Gloo bootstrap, belongs to the application example.
 import argparse
 import logging
 import os
+import socket
 import time
 import traceback
 from datetime import timedelta
@@ -22,6 +23,9 @@ from cutlass.cute.runtime import from_dlpack
 
 from nixl import cute as device
 from nixl import nixl_agent, nixl_agent_config, nixl_thread_sync_t
+
+
+TRANSFERS_PER_PEER = 3
 
 
 @cute.jit
@@ -167,14 +171,16 @@ def launch(
         )
 
 
-def run_peer(agent, peer_name, args, level, threads, first_sequence):
+def run_peer(agent, peer_name, args, level, threads, sequences, retiring):
     rank = dist.get_rank()
     peer = 1 - rank
     stream = torch.cuda.current_stream()
     # A one-word overrun must copy a different value into the destination guard.
     src = torch.full((args.elements + 4,), -2, device="cuda", dtype=torch.int32)
     recv = torch.full_like(src, -1)
-    ready = torch.tensor([0, (first_sequence - 1) * 7], device="cuda", dtype=torch.int64)
+    ready = torch.tensor(
+        [0, (sequences.start - 1) * 7], device="cuda", dtype=torch.int64
+    )
     observed = torch.empty(args.elements, device="cuda", dtype=torch.int32)
     requests = torch.zeros(device.REQUEST_BYTES, device="cuda", dtype=torch.uint8)
     status = torch.zeros(threads * 2, device="cuda", dtype=torch.int32)
@@ -193,7 +199,10 @@ def run_peer(agent, peer_name, args, level, threads, first_sequence):
     deadline = time.monotonic() + 60
     while b"connected" not in agent.get_new_notifs().get(peer_name, []):
         if time.monotonic() > deadline:
-            raise TimeoutError(f"NIXL connection handshake with {peer_name}")
+            raise TimeoutError(
+                f"rank {rank} on {socket.gethostname()}: NIXL handshake with "
+                f"{peer_name} timed out before sequence {sequences.start}"
+            )
         time.sleep(0.001)
     dist.barrier()
     local = agent.prep_mem_view(agent.get_xfer_descs([ready, src]))
@@ -211,28 +220,30 @@ def run_peer(agent, peer_name, args, level, threads, first_sequence):
     )
     compiled = cute.compile(launch, *tensors, local, remote, cutlass.Int64(1), *tail)
     dist.barrier()
-    for sequence in range(first_sequence, first_sequence + 3):
+    for sequence in sequences:
         # Constexpr launch parameters were consumed by cute.compile.
         compiled(*tensors, local, remote, cutlass.Int64(sequence), cu_stream)
         # Validation/reuse boundary only; no CPU involvement inside the kernel.
         stream.synchronize()
-        assert status.count_nonzero().item() == 0, status.cpu().tolist()
-        if rank == 1:
+        if rank == 0:
+            assert status.count_nonzero().item() == 0, (sequence, status.tolist())
+        else:
             expected = torch.arange(args.elements, device="cuda", dtype=torch.int32)
             torch.testing.assert_close(
                 observed, expected + sequence * 10007, rtol=0, atol=0
             )
-            assert ready.tolist() == [0, sequence * 7]
-            assert recv[:3].tolist() == [-1, -1, -1] and recv[-1].item() == -1
+            counter = ready.tolist()
+            assert counter == [0, sequence * 7], (sequence, counter)
+            guards = recv[:3].tolist() + [recv[-1].item()]
+            assert guards == [-1] * 4, (sequence, guards)
         dist.barrier()  # Receiver has consumed this generation before reuse.
     agent.release_mem_view(remote)
     agent.release_mem_view(local)
     dist.barrier()  # All borrowed views gone before owners deregister memory.
-    replacing = args.reconnect and first_sequence == 1
-    if replacing and rank == 1:
+    if retiring and rank == 1:
         dist.barrier()  # Keep the original receiver alive until the sender retires it.
     removed = agent.remove_remote_agent(peer_name)
-    if replacing and rank == 0:
+    if retiring and rank == 0:
         if not removed:
             raise RuntimeError(f"sender could not retire {peer_name}")
         dist.barrier()
@@ -246,7 +257,7 @@ def main():
     parser.add_argument("--elements", type=int, default=1037)
     parser.add_argument("--defer", action="store_true")
     parser.add_argument(
-        "--reconnect",
+        "--replace-peer",
         action="store_true",
         help="replace the receiver agent after the first three validated transfers",
     )
@@ -259,9 +270,11 @@ def main():
         "block": (device.BLOCK, 128),
     }[args.level]
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+    # Establish the selected CUDA context before UCX constructs its device backend.
+    torch.cuda.current_stream().synchronize()
     dist.init_process_group("gloo", timeout=timedelta(seconds=120))
     if dist.get_world_size() != 2:
-        raise ValueError("run with torchrun --standalone --nproc-per-node=2")
+        raise ValueError("compute_put.py requires two ranks")
     config = nixl_agent_config(
         backends=["UCX"],
         enable_prog_thread=True,
@@ -270,17 +283,28 @@ def main():
     rank = dist.get_rank()
     # Keep the initiating agent alive across retirement of the first peer.
     sender = nixl_agent("cute-0", config) if rank == 0 else None
-    receivers = ("cute-1", "cute-1-replacement") if args.reconnect else ("cute-1",)
+    receivers = ("cute-1", "cute-1-replacement") if args.replace_peer else ("cute-1",)
     for epoch, receiver_name in enumerate(receivers):
         agent = sender if rank == 0 else nixl_agent(receiver_name, config)
         peer_name = receiver_name if rank == 0 else "cute-0"
-        if args.reconnect:
-            logging.info("rank %d: starting generation %d with %s", rank, epoch + 1, peer_name)
-        run_peer(agent, peer_name, args, level, threads, first_sequence=1 + 3 * epoch)
-        if args.reconnect:
-            logging.info("rank %d: verified generation %d with %s", rank, epoch + 1, peer_name)
+        start = 1 + TRANSFERS_PER_PEER * epoch
+        sequences = range(start, start + TRANSFERS_PER_PEER)
+        retiring = epoch + 1 < len(receivers)
+        if args.replace_peer:
+            logging.info(
+                "rank %d: starting sequence %d with %s", rank, start, peer_name
+            )
+        run_peer(agent, peer_name, args, level, threads, sequences, retiring)
+        if args.replace_peer:
+            logging.info(
+                "rank %d: verified sequences %d-%d with %s",
+                rank,
+                start,
+                sequences[-1],
+                peer_name,
+            )
         del agent
-        if epoch + 1 < len(receivers):
+        if retiring:
             dist.barrier()  # Destroy the old receiver before creating its replacement.
     dist.destroy_process_group()
     logging.info(
